@@ -2,6 +2,16 @@
 
 在 Hyprland + HyDE 中，让 Win+A 应用搜索菜单显示当前屏幕的 Vivid 实时壁纸。关闭 Vivid 后恢复 HyDE 原生菜单。搜索 **Vivid Wallpaper** 并回车即可切换开关，不添加开机自启。
 
+## 效果预览
+
+按 **Win + A** 打开应用搜索。菜单背景随当前屏幕的 Vivid 壁纸实时更新，右侧渐暗以便阅读应用名称。下图为实机静态截图，使用示例应用列表。
+
+| 场景壁纸 · [阮梅 闻芳](https://steamcommunity.com/sharedfiles/filedetails/?id=3132637397) | 网页壁纸 · [图鲸鲸](https://steamcommunity.com/sharedfiles/filedetails/?id=3820189840) |
+| :---: | :---: |
+| ![场景壁纸铺满 Rofi 菜单，右侧选中 Vivid Wallpaper](docs/images/scene.webp) | ![带有时钟的网页壁纸显示在 Rofi 应用列表后方](docs/images/web.webp) |
+
+点击图片可查看大图。壁纸及图标归各自权利人所有，不随项目分发原始壁纸。
+
 ## 环境
 
 针对 Hyprland 0.57 Lua、HyDE `style_1`、Wayland Rofi 2.1 和 [Vivid v1.0.12](https://github.com/ayasa520/Vivid/releases/tag/v1.0.12) 开发。需预先安装 Vivid Flatpak 及官方 `~/.local/bin/vivid-layer-shell-consumer`。依赖 Python 3（支持 pidfd）、curl、flock、notify-send、Git、CMake、Ninja、pkg-config、C 编译器及 Vivid layer-shell 依赖（Wayland、wayland-protocols、EGL、GLES、json-c）。
