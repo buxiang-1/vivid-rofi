@@ -1,0 +1,525 @@
+--- a/consumer/layer-shell/src/vivid_wayland_app.c
++++ b/consumer/layer-shell/src/vivid_wayland_app.c
+@@ -407,6 +407,7 @@
+     output->awaiting_frame = true;
+     output->next_swap_usec = vivid_wayland_monotonic_usec() + output_frame_period_usec(output);
+     output->present_count++;
++    preview.frames++;
+     wl_display_flush(output->app->display);
+ }
+ 
+@@ -543,6 +544,16 @@
+         source.h = (double)generation->height;
+     }
+ 
++    /* Same texture as the desktop. Uniform cover, no change to producer extent. */
++    double aspect = (double)surface_w / surface_h;
++    if (source.w > aspect * source.h) {
++        source.x += (source.w - aspect * source.h) * .5;
++        source.w = aspect * source.h;
++    } else {
++        source.y += (source.h - source.w / aspect) * .5;
++        source.h = source.w / aspect;
++    }
++    dest = (VividWaylandRect){ 0, 0, surface_w, surface_h };
+     bool drawn = vivid_wayland_egl_draw_frame(&output->app->egl,
+                                               buffer->gl_texture,
+                                               surface_w,
+@@ -595,23 +606,6 @@
+ }
+ 
+ static void
+-draw_clear_placeholder(VividWaylandOutput* output)
+-{
+-    vivid_wayland_output_ensure_egl(output);
+-    if (output->egl_surface == EGL_NO_SURFACE)
+-        return;
+-    if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
+-        return;
+-    int32_t surface_w = 0, surface_h = 0;
+-    vivid_wayland_output_buffer_size(output, &surface_w, &surface_h);
+-    float clear[4] = { 0.02f, 0.02f, 0.04f, 1.0f };
+-    vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, NULL, NULL,
+-                                 clear);
+-    output->swap_pending = true;
+-    vivid_wayland_output_commit_swap(output);
+-}
+-
+-static void
+ handle_layer_configure(void* data,
+                        struct zwlr_layer_surface_v1* layer,
+                        uint32_t serial,
+@@ -638,10 +632,8 @@
+                       serial);
+     if (first && output->app && output->app->initial_topology_ready)
+         vivid_wayland_producer_restart_for_topology(output->app, "layer surface configured");
+-    if (first)
+-        draw_clear_placeholder(output);
+-    else
+-        vivid_wayland_output_ensure_egl(output);
++    /* Keep the static cover visible until the first actual frame. */
++    vivid_wayland_output_ensure_egl(output);
+     if (output->pending_frame)
+         vivid_wayland_output_present(output);
+     if (first && output->app && output->app->caps_sent)
+@@ -699,36 +691,21 @@
+     if (output->destroyed || output->layer_closed || !output->wl_output || !output->wl_done ||
+         !app->compositor || !app->layer_shell || output->layer_surface)
+         return;
++    if (!output->have_name || strcmp(output->name, preview.name)) return;
+     output->surface = wl_compositor_create_surface(app->compositor);
+-    uint32_t layer = ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+-    switch (output->app->layer) {
+-    case VIVID_WAYLAND_LAYER_BACKGROUND:
+-        layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+-        break;
+-    case VIVID_WAYLAND_LAYER_TOP:
+-        layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+-        break;
+-    case VIVID_WAYLAND_LAYER_OVERLAY:
+-        layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+-        break;
+-    case VIVID_WAYLAND_LAYER_BOTTOM:
+-    default:
+-        break;
+-    }
+     output->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+-        app->layer_shell, output->surface, output->wl_output, layer, VIVID_WAYLAND_SURFACE_NAMESPACE);
++        app->layer_shell, output->surface, output->wl_output,
++        ZWLR_LAYER_SHELL_V1_LAYER_TOP, VIVID_WAYLAND_SURFACE_NAMESPACE);
+     zwlr_layer_surface_v1_add_listener(output->layer_surface, &layer_listener, output);
+-    zwlr_layer_surface_v1_set_size(output->layer_surface, 0, 0);
+-    zwlr_layer_surface_v1_set_anchor(output->layer_surface,
+-                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+-    zwlr_layer_surface_v1_set_exclusive_zone(output->layer_surface, -1);
++    zwlr_layer_surface_v1_set_size(output->layer_surface, preview.w, preview.h);
++    /* Same usable area and vertical centering as Rofi, even if Waybar restarts. */
++    zwlr_layer_surface_v1_set_anchor(output->layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
++    zwlr_layer_surface_v1_set_margin(output->layer_surface, 0, 0, 0, preview.left);
++    zwlr_layer_surface_v1_set_exclusive_zone(output->layer_surface, 0);
+     zwlr_layer_surface_v1_set_keyboard_interactivity(output->layer_surface, 0);
+ 
+     struct wl_region* input = wl_compositor_create_region(app->compositor);
+-    wl_region_add(input, 0, 0, INT32_MAX, INT32_MAX);
++    /* Leave input empty: all clicks and keys stay with Rofi. */
+     wl_surface_set_input_region(output->surface, input);
+     wl_region_destroy(input);
+ 
+@@ -1029,7 +1006,7 @@
+     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+         vivid_wayland_input_bind_shm(app, registry, name, version);
+     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
+-        vivid_wayland_input_bind_seat(app, registry, name, version);
++        return; /* Preview never binds a seat. */
+     } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+         app->layer_shell = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
+     } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+@@ -1067,13 +1044,11 @@
+ static void
+ renumber_outputs(VividWaylandApp* app)
+ {
+-    uint32_t index = 0;
+     for (uint32_t i = 0; i < app->n_outputs; i++) {
+-        if (app->outputs[i].destroyed || app->outputs[i].layer_closed)
+-            continue;
+-        app->outputs[i].monitor_index = index;
+-        app->outputs[i].consumer_output_id = index + 1;
+-        index++;
++        if (!strcmp(app->outputs[i].name, preview.name)) {
++            app->outputs[i].monitor_index = preview.index;
++            app->outputs[i].consumer_output_id = preview.id;
++        }
+     }
+ }
+ 
+@@ -1127,9 +1102,6 @@
+     wl_registry_add_listener(app->registry, &registry_listener, app);
+     wl_display_roundtrip(app->display);
+     wl_display_roundtrip(app->display);
+-    if (!app->seat)
+-        vivid_wayland_warn("compositor advertises no wl_seat; pointer interaction is unavailable");
+-
+     if (!bind_output_layers(app))
+         return false;
+     if (!vivid_wayland_egl_init(&app->egl, app->display))
+@@ -1144,7 +1116,7 @@
+         if (output->destroyed || !output->configured)
+             continue;
+         if (output->egl_surface == EGL_NO_SURFACE)
+-            draw_clear_placeholder(output);
++            vivid_wayland_output_ensure_egl(output);
+         if (output->pending_frame)
+             vivid_wayland_output_present(output);
+     }
+@@ -1204,9 +1176,11 @@
+     sigaction(SIGINT, &sa, NULL);
+     sigaction(SIGTERM, &sa, NULL);
+ 
+-    vivid_wayland_producer_connect(app);
+-
+-    while (app->running) {
++    uint64_t start = vivid_wayland_monotonic_usec();
++    if (!vivid_wayland_producer_connect(app)) return 1;
++    while (app->running && app->producer_fd >= 0) {
++        if (vivid_wayland_monotonic_usec() - start >
++            (preview.frames ? 120000000ull : 2000000ull)) break;
+         while (wl_display_prepare_read(app->display) != 0) {
+             if (wl_display_dispatch_pending(app->display) < 0) {
+                 vivid_wayland_error("wl_display_dispatch_pending failed");
+@@ -1220,7 +1194,7 @@
+         }
+         wl_display_flush(app->display);
+ 
+-        struct pollfd fds[2];
++        struct pollfd fds[3];
+         nfds_t n = 0;
+         fds[n].fd = wl_display_get_fd(app->display);
+         fds[n].events = POLLIN;
+@@ -1237,16 +1211,10 @@
+             n++;
+         }
+ 
++        int owner = (int)n;
++        fds[n++] = (struct pollfd){ .fd = preview.pidfd, .events = POLLIN };
+         int timeout_ms = present_timeout_ms(app);
+-        if (app->producer_fd < 0) {
+-            uint64_t now = vivid_wayland_monotonic_usec();
+-            int reconnect_ms = 0;
+-            if (now < app->next_reconnect_usec)
+-                reconnect_ms = (int)((app->next_reconnect_usec - now) / 1000ull);
+-            if (timeout_ms < 0 || reconnect_ms < timeout_ms)
+-                timeout_ms = reconnect_ms;
+-        }
+-
++        if (timeout_ms < 0 || timeout_ms > 250) timeout_ms = 250;
+         int rc = poll(fds, n, timeout_ms);
+         if (rc < 0) {
+             if (errno == EINTR) {
+@@ -1280,10 +1248,7 @@
+                 vivid_wayland_producer_on_writable(app);
+         }
+ 
+-        if (app->producer_fd < 0 &&
+-            vivid_wayland_monotonic_usec() >= app->next_reconnect_usec)
+-            vivid_wayland_producer_connect(app);
+-
++        if (fds[owner].revents) break;
+         flush_pending_swaps(app);
+     }
+ 
+--- a/consumer/layer-shell/src/vivid_wayland_app.h
++++ b/consumer/layer-shell/src/vivid_wayland_app.h
+@@ -15,6 +15,14 @@
+ #define VIVID_WAYLAND_RECONNECT_INITIAL_MS 1200u
+ #define VIVID_WAYLAND_RECONNECT_MAX_MS 30000u
+ 
++typedef struct {
++    int pidfd, left, top, w, h, lw, lh, pw, ph, scale120;
++    const char *name;
++    uint32_t id, index, frames;
++    uint64_t next_frame;
++} Preview;
++extern Preview preview;
++
+ enum VividWaylandLayer {
+     VIVID_WAYLAND_LAYER_BACKGROUND = 0,
+     VIVID_WAYLAND_LAYER_BOTTOM = 1,
+--- a/consumer/layer-shell/src/vivid_wayland_egl.c
++++ b/consumer/layer-shell/src/vivid_wayland_egl.c
+@@ -68,17 +68,23 @@
+     "attribute vec2 a_pos;\n"
+     "attribute vec2 a_uv;\n"
+     "varying vec2 v_uv;\n"
++    "varying mediump float panel_x;\n"
+     "void main() {\n"
+     "  v_uv = a_uv;\n"
++    "  panel_x = a_pos.x * 0.5 + 0.5;\n"
+     "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+     "}\n";
+ 
+ static const char* k_frag_src =
+     "precision mediump float;\n"
+     "varying vec2 v_uv;\n"
++    "varying mediump float panel_x;\n"
+     "uniform sampler2D u_tex;\n"
+     "void main() {\n"
+-    "  gl_FragColor = texture2D(u_tex, v_uv);\n"
++    /* Keep the list readable without an opaque pane or compositor blur. */
++    "  vec4 pixel = texture2D(u_tex, v_uv);\n"
++    "  float shade = 0.43 * smoothstep(0.40, 0.67, panel_x);\n"
++    "  gl_FragColor = vec4(pixel.rgb * (1.0 - shade), 1.0);\n"
+     "}\n";
+ 
+ static bool
+--- a/consumer/layer-shell/src/vivid_wayland_main.c
++++ b/consumer/layer-shell/src/vivid_wayland_main.c
+@@ -1,90 +1,48 @@
+ #define _GNU_SOURCE
+-
+ #include "vivid_wayland_app.h"
+-#include "vivid_wayland_log.h"
+ #include "vivid_wayland_util.h"
+-
++#include <errno.h>
++#include <poll.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+-static void
+-usage(const char* argv0)
+-{
+-    fprintf(stderr,
+-            "Usage: %s [--layer background|bottom|top|overlay]\n"
+-            "\n"
+-            "Layer-shell wallpaper consumer for compositors that advertise\n"
+-            "zwlr_layer_shell_v1 (Sway, Hyprland, labwc, river, wayfire, niri, ...).\n"
+-            "GNOME still needs consumer/gnome; KDE still has consumer/kde.\n"
+-            "\n"
+-            "  --layer background|bottom|top|overlay\n"
+-            "                          wallpaper layer. Default: bottom, or background on niri.\n"
+-            "                          Hyprland widgets on the bottom layer: --layer background\n",
+-            argv0);
+-}
++/* Separate, short-lived preview client. No producer or desktop configuration writes. */
++Preview preview;
+ 
+-static const char*
+-layer_name(enum VividWaylandLayer layer)
++static int number(const char *text, int lo, int hi)
+ {
+-    switch (layer) {
+-    case VIVID_WAYLAND_LAYER_BACKGROUND:
+-        return "background";
+-    case VIVID_WAYLAND_LAYER_TOP:
+-        return "top";
+-    case VIVID_WAYLAND_LAYER_OVERLAY:
+-        return "overlay";
+-    case VIVID_WAYLAND_LAYER_BOTTOM:
+-    default:
+-        return "bottom";
+-    }
++    char *end = NULL;
++    errno = 0;
++    long v = strtol(text, &end, 10);
++    if (errno || end == text || *end || v < lo || v > hi) exit(2);
++    return (int)v;
+ }
+ 
+-int
+-main(int argc, char** argv)
++int main(int argc, char **argv)
+ {
+-    enum VividWaylandLayer layer = VIVID_WAYLAND_LAYER_BOTTOM;
+-    bool layer_set = false;
+-
+-    for (int i = 1; i < argc; i++) {
+-        if ((strcmp(argv[i], "--layer") == 0) && i + 1 < argc) {
+-            i++;
+-            if (strcmp(argv[i], "bottom") == 0)
+-                layer = VIVID_WAYLAND_LAYER_BOTTOM;
+-            else if (strcmp(argv[i], "background") == 0)
+-                layer = VIVID_WAYLAND_LAYER_BACKGROUND;
+-            else if (strcmp(argv[i], "top") == 0)
+-                layer = VIVID_WAYLAND_LAYER_TOP;
+-            else if (strcmp(argv[i], "overlay") == 0)
+-                layer = VIVID_WAYLAND_LAYER_OVERLAY;
+-            else {
+-                fprintf(stderr, "unknown layer '%s'\n", argv[i]);
+-                return 2;
+-            }
+-            layer_set = true;
+-        } else {
+-            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+-            usage(argv[0]);
+-            return 2;
+-        }
+-    }
+-
+-    enum VividWaylandCompositor compositor = vivid_wayland_detect_compositor();
+-    if (!layer_set && vivid_wayland_prefer_background_layer(compositor))
+-        layer = VIVID_WAYLAND_LAYER_BACKGROUND;
+-
++    if (argc != 14 || !*argv[2] || strlen(argv[2]) >= 64) return 2;
++    preview = (Preview) {
++        .pidfd = number(argv[1], 3, 1048576), .name = argv[2],
++        .left = number(argv[3], 0, 32768), .top = number(argv[4], 0, 32768),
++        .w = number(argv[5], 64, 1200), .h = number(argv[6], 64, 1200),
++        .id = number(argv[7], 1, 65535), .index = number(argv[8], 0, 255),
++        .lw = number(argv[9], 1, 32768), .lh = number(argv[10], 1, 32768),
++        .pw = number(argv[11], 1, 32768), .ph = number(argv[12], 1, 32768),
++        .scale120 = number(argv[13], 120, 480),
++    };
++    struct pollfd watch = { .fd = preview.pidfd, .events = POLLIN };
++    if (poll(&watch, 1, 0) != 0 || preview.left + preview.w > preview.lw ||
++        preview.top + preview.h > preview.lh ||
++        (preview.lw * preview.scale120 + 60) / 120 != preview.pw ||
++        (preview.lh * preview.scale120 + 60) / 120 != preview.ph) return 2;
++    alarm(125);
+     VividWaylandApp app;
+-    if (!vivid_wayland_app_init(&app, layer)) {
+-        vivid_wayland_app_finish(&app);
+-        return 1;
+-    }
+-
+-    vivid_wayland_log("listening on %s compositor=%s layer=%s namespace=%s",
+-                      app.socket_path,
+-                      vivid_wayland_compositor_name(compositor),
+-                      layer_name(layer),
+-                      VIVID_WAYLAND_SURFACE_NAMESPACE);
+-    int rc = vivid_wayland_app_run(&app);
++    int rc = 1;
++    if (vivid_wayland_app_init(&app, VIVID_WAYLAND_LAYER_TOP) && !poll(&watch,1,0))
++        rc = vivid_wayland_app_run(&app);
++    fprintf(stderr, "preview: %u frames presented\n", preview.frames);
+     vivid_wayland_app_finish(&app);
+     return rc;
+ }
+--- a/consumer/layer-shell/src/vivid_wayland_producer.c
++++ b/consumer/layer-shell/src/vivid_wayland_producer.c
+@@ -215,17 +215,10 @@
+ output_payload(const VividWaylandOutput* output, uint32_t layout_count, bool is_update)
+ {
+     json_object* object = json_object_new_object();
+-    double scale = vivid_wayland_output_scale(output);
+-    int32_t physical_w = 0;
+-    int32_t physical_h = 0;
+-    vivid_wayland_output_buffer_size(output, &physical_w, &physical_h);
+-    int32_t logical_w = output->configured_w > 0 ? output->configured_w : output->logical_w;
+-    int32_t logical_h = output->configured_h > 0 ? output->configured_h : output->logical_h;
+-    if (logical_w <= 0)
+-        logical_w = output->mode_w > 0 ? output->mode_w : 1280;
+-    if (logical_h <= 0)
+-        logical_h = output->mode_h > 0 ? output->mode_h : 720;
+-
++    /* Never send the size of the Rofi panel to the desktop renderer. */
++    double scale = preview.scale120 / 120.0;
++    int32_t physical_w = preview.pw, physical_h = preview.ph;
++    int32_t logical_w = preview.lw, logical_h = preview.lh;
+     if (is_update) {
+         json_object_object_add(object,
+                                VIVID_JSON_UPDATE_OUTPUT_OUTPUT_ID,
+@@ -314,14 +307,23 @@
+         VividWaylandOutput* output = &app->outputs[i];
+         if (!output_is_publishable(output) || output->registered)
+             continue;
++        if (strcmp(output->name, preview.name) || output->transform ||
++            output->mode_w != preview.pw || output->mode_h != preview.ph ||
++            output->logical_w != preview.lw || output->logical_h != preview.lh ||
++            output->configured_w != preview.w || output->configured_h != preview.h ||
++            output->consumer_output_id != preview.id || count != 1) {
++            vivid_wayland_warn("display or panel geometry changed; keeping static cover");
++            app->running = false;
++            return;
++        }
+         json_object* payload = output_payload(output, count, false);
+         vivid_wayland_log(
+             "REGISTER_OUTPUT monitor=%u consumerOutputId=%u logical=%dx%d scale=%.3f name=%s",
+             output->monitor_index,
+             output->consumer_output_id,
+-            output->configured_w,
+-            output->configured_h,
+-            vivid_wayland_output_scale(output),
++            preview.lw,
++            preview.lh,
++            preview.scale120 / 120.0,
+             output->name[0] ? output->name : "(unnamed)");
+         send_json(app, VIVID_DISPLAY_REQ_REGISTER_OUTPUT, payload);
+         json_object_put(payload);
+@@ -332,17 +334,13 @@
+ void
+ vivid_wayland_producer_update_output(VividWaylandApp* app, VividWaylandOutput* output)
+ {
+-    if (!app || !output_is_publishable(output) || app->producer_fd < 0 || !output->registered ||
+-        output->producer_output_id == 0)
+-        return;
+-    uint32_t count = 0;
+-    for (uint32_t i = 0; i < app->n_outputs; i++) {
+-        if (output_is_publishable(&app->outputs[i]))
+-            count++;
+-    }
+-    json_object* payload = output_payload(output, count, true);
+-    send_json(app, VIVID_DISPLAY_REQ_UPDATE_OUTPUT, payload);
+-    json_object_put(payload);
++    /* No layout mutations from the preview. Exit if the monitor changed. */
++    if (app && output && output->registered &&
++        (output->logical_w != preview.lw || output->logical_h != preview.lh ||
++         output->mode_w != preview.pw || output->mode_h != preview.ph ||
++         strcmp(output->name, preview.name) || output->transform ||
++         output->configured_w != preview.w || output->configured_h != preview.h))
++        app->running = false;
+ }
+ 
+ void
+@@ -351,32 +349,11 @@
+                                         uint32_t reason,
+                                         const char* message)
+ {
+-    if (!app || !generation || generation->fourcc == 0)
+-        return;
+-    json_object* object = json_object_new_object();
+-    char generation_text[32];
+-    char modifier_text[32];
+-    snprintf(generation_text, sizeof(generation_text), "%llu", (unsigned long long)generation->id);
+-    snprintf(modifier_text, sizeof(modifier_text), "%llu", (unsigned long long)generation->modifier);
+-    json_object_object_add(object, VIVID_JSON_BIND_FAILED_OUTPUT_ID,
+-                           json_object_new_int64(generation->output_id));
+-    json_object_object_add(object, VIVID_JSON_BIND_FAILED_GENERATION,
+-                           json_object_new_string(generation_text));
+-    json_object_object_add(object, VIVID_JSON_BIND_FAILED_FOURCC,
+-                           json_object_new_int64(generation->fourcc));
+-    json_object_object_add(object, VIVID_JSON_BIND_FAILED_MODIFIER,
+-                           json_object_new_string(modifier_text));
+-    json_object_object_add(object, VIVID_JSON_BIND_FAILED_REASON, json_object_new_int((int)reason));
+-    json_object_object_add(object, VIVID_JSON_BIND_FAILED_MESSAGE,
+-                           json_object_new_string(message ? message : "DMA-BUF import failed"));
+-    vivid_wayland_warn("BIND_FAILED output=%u generation=%llu fourcc=0x%08x reason=%u: %s",
+-                       generation->output_id,
+-                       (unsigned long long)generation->id,
+-                       generation->fourcc,
+-                       reason,
+-                       message ? message : "");
+-    send_json(app, VIVID_DISPLAY_REQ_BIND_FAILED, object);
+-    json_object_put(object);
++    (void)generation;
++    (void)reason;
++    vivid_wayland_warn("preview unavailable: %s", message ? message : "import failure");
++    /* Do not renegotiate the desktop's buffer format on preview failure. */
++    if (app) app->running = false;
+ }
+ 
+ void
+@@ -810,6 +787,16 @@
+         return;
+     }
+ 
++    /* Same release path as superseded frames: never hold a skipped buffer. */
++    uint64_t now = vivid_wayland_monotonic_usec();
++    if (now < preview.next_frame || !app->running) {
++        if (!vivid_wayland_signal_release_syncobj(generation->render_node, release_fd,
++                                                 "preview-skip")) app->running = false;
++        vivid_wayland_close_fd(&acquire_fd);
++        vivid_wayland_close_fd(&release_fd);
++        return;
++    }
++    preview.next_frame = now + 40000; /* at most 25 fps */
+     if (output->pending_frame) {
+         vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
+                                              "superseded");
+--- a/consumer/layer-shell/src/vivid_wayland_util.h
++++ b/consumer/layer-shell/src/vivid_wayland_util.h
+@@ -6,8 +6,8 @@
+ #include <stdint.h>
+ 
+ #define VIVID_WAYLAND_DESKTOP_ID "layer-shell"
+-#define VIVID_WAYLAND_CLIENT_NAME "layer-shell"
+-#define VIVID_WAYLAND_SURFACE_NAMESPACE "vivid"
++#define VIVID_WAYLAND_CLIENT_NAME "vivid-rofi-preview"
++#define VIVID_WAYLAND_SURFACE_NAMESPACE "vivid-rofi-preview"
+ 
+ enum VividWaylandCompositor {
+     VIVID_WAYLAND_COMPOSITOR_UNKNOWN = 0,

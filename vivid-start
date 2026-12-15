@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# With no argument keep the original start-only CLI. The application menu toggles.
+set -eu
+app=io.github.ayasa520.Vivid
+consumer="$HOME/.local/bin/vivid-layer-shell-consumer"
+log="$HOME/.cache/vivid-run-logs"
+mkdir -p "$log"
+exec 9>"$XDG_RUNTIME_DIR/vivid-start.lock"
+flock -n 9 || exit 0
+notice() { notify-send -t 1800 -i "$app" Vivid "$1" 9>&- || :; }
+fail() { notice "$1"; exit 1; }
+# A portal image loader can have the same application ID. Do not count or
+# terminate that sandbox as a wallpaper service.
+instances() {
+    local id name pid
+    while read -r id name pid; do
+        [[ $name == "$app" && $pid =~ ^[0-9]+$ ]] || continue
+        if grep -zExq '(/app/bin/)?vivid' "/proc/$pid/cmdline" 2>/dev/null; then
+            echo "$id"
+        fi
+    done < <(flatpak ps --columns=instance,application,pid)
+}
+consumers() {
+    local pid
+    for pid in $(pgrep -u "$UID" -f '(^|/)vivid-layer-shell-consumer( |$)' || :); do
+        if [[ /proc/$pid/exe -ef "$consumer" ]]; then echo "$pid"; fi
+    done
+}
+ready() {
+    [[ -S "$XDG_RUNTIME_DIR/vivid/display-v1.sock" ]] &&
+        curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:8765/api/state >/dev/null 2>&1
+}
+stop() {
+    local pid id
+    # Close only the desktop consumer, not the Rofi preview or other wallpapers.
+    for pid in $(consumers); do kill -TERM "$pid" 2>/dev/null || :; done
+    # Use the Flatpak launcher's cleanup trap to finish renderer and CEF shutdown.
+    for pid in $(pgrep -u "$UID" -fx 'bash /app/bin/vivid' || :); do
+        if grep -Fqx "name=$app" "/proc/$pid/root/.flatpak-info" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || :
+        fi
+    done
+    for i in {1..30}; do
+        if [[ -z $(instances) && -z $(consumers) ]]; then return 0; fi
+        sleep .2
+    done
+    for id in $(instances); do flatpak kill "$id" 2>/dev/null || :; done
+    for i in {1..10}; do
+        if [[ -z $(instances) && -z $(consumers) ]]; then return 0; fi
+        sleep .2
+    done
+    fail 'Vivid 尚未完全退出，请稍后重试'
+}
+case ${1:-start} in
+    --toggle) if [[ -n $(consumers) || -n $(instances) ]]; then
+                  stop; notice '动态壁纸已关闭'; exit 0
+              fi ;;
+    --stop) stop; exit 0 ;;
+    start|--start) ;;
+    *) exit 2 ;;
+esac
+if ! ready && [[ -z $(instances) ]]; then
+    setsid -f flatpak run "$app" 9>&- </dev/null >>"$log/producer.log" 2>&1
+fi
+for i in {1..60}; do ready && break; sleep .25; done
+ready || fail '壁纸服务未就绪，请查看 ~/.cache/vivid-run-logs/producer.log'
+if [[ -z $(consumers) ]]; then
+    setsid -f "$consumer" 9>&- </dev/null >>"$log/consumer.log" 2>&1
+fi
+for i in {1..40}; do
+    if hyprctl layers | grep -q 'namespace: vivid,'; then
+        if [[ ${1:-} == --toggle ]]; then notice '动态壁纸已开启'; fi
+        exit 0
+    fi
+    sleep .25
+done
+fail '壁纸图层未启动，请查看 ~/.cache/vivid-run-logs/consumer.log'

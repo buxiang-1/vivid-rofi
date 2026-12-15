@@ -1,0 +1,3 @@
+#!/bin/sh
+# With Vivid off, use HyDE exactly as the original Win+A binding did.
+exec hyde-shell rofilaunch d

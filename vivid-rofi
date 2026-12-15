@@ -1,0 +1,6 @@
+#!/bin/sh
+base="$HOME/.local/lib/vivid-rofi"
+if [ ! -S "${XDG_RUNTIME_DIR}/vivid/display-v1.sock" ] || [ -e "$base/disabled" ] || [ ! -x "$base/launcher.py" ] || [ ! -x "$base/preview" ]; then
+    exec "$base/plain-launcher"
+fi
+exec "$base/launcher.py"

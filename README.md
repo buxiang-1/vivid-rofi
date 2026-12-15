@@ -1,0 +1,45 @@
+# Vivid Rofi
+
+在 Hyprland + HyDE 中，让 Win+A 应用搜索菜单显示当前屏幕的 Vivid 实时壁纸。关闭 Vivid 后恢复 HyDE 原生菜单。搜索 **Vivid Wallpaper** 并回车即可切换开关，不添加开机自启。
+
+## 环境
+
+针对 Hyprland 0.57 Lua、HyDE `style_1`、Wayland Rofi 2.1 和 [Vivid v1.0.12](https://github.com/ayasa520/Vivid/releases/tag/v1.0.12) 开发。需预先安装 Vivid Flatpak 及官方 `~/.local/bin/vivid-layer-shell-consumer`。依赖 Python 3（支持 pidfd）、curl、flock、notify-send、Git、CMake、Ninja、pkg-config、C 编译器及 Vivid layer-shell 依赖（Wayland、wayland-protocols、EGL、GLES、json-c）。
+
+## 构建和安装
+
+```sh
+./build.sh  # 或 ./build.sh /path/to/Vivid 使用已有的上游源码仓库
+```
+
+以下命令会覆盖同名文件，请先备份。无需 sudo。
+
+```sh
+base="$HOME/.local/lib/vivid-rofi"
+mkdir -p "$base" "$HOME/.local/bin" "$HOME/.local/share/applications"
+install -m755 launcher.py plain-launcher build/preview "$base/"
+install -m755 vivid-start vivid-rofi "$HOME/.local/bin/"
+cat > "$HOME/.local/share/applications/io.github.ayasa520.Vivid.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Vivid Wallpaper
+Exec="$HOME/.local/bin/vivid-start" --toggle
+Icon=io.github.ayasa520.Vivid
+Terminal=false
+Categories=Utility;
+DESKTOP
+```
+
+在 `~/.config/hypr/hyprland.lua` 中替换原有 Win+A 绑定，不要重复添加：
+
+```lua
+hl.bind("SUPER + A", hl.dsp.exec_cmd("pkill -x rofi || " .. os.getenv("HOME") .. "/.local/bin/vivid-rofi"), { description = "application finder" })
+```
+
+执行 `hyprctl reload`。首次使用需在 Vivid 中选择壁纸。`vivid-start --stop` 可关闭壁纸；在 `~/.local/lib/vivid-rofi/` 创建 `disabled` 空文件可单独停用菜单预览。
+
+## 限制与许可
+
+菜单固定 1198×628 逻辑像素，实时预览上限 25 FPS、120 秒。预览期间 Vivid 可能暂时多显示一个输出，关闭菜单后再调整显示器设置。见 [实现说明](NOTES.md)。手动测试脚本需 Pillow 和 grim，会短暂开启测试菜单并比较菜单区域像素；正常启动不截图。
+
+非官方集成。`preview.patch` 修改上游 Vivid 的 layer-shell 消费端，基准提交见 `version`。遵循上游 GPL v2，见 [LICENSE](LICENSE)。不含壁纸资源。
