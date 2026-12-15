@@ -4,6 +4,8 @@ set -eu
 app=io.github.ayasa520.Vivid
 consumer="$HOME/.local/bin/vivid-layer-shell-consumer"
 log="$HOME/.cache/vivid-run-logs"
+marker="$XDG_RUNTIME_DIR/vivid-rofi-nvidia.pid"
+vendor=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
 mkdir -p "$log"
 exec 9>"$XDG_RUNTIME_DIR/vivid-start.lock"
 flock -n 9 || exit 0
@@ -32,6 +34,7 @@ ready() {
 }
 stop() {
     local pid id
+    rm -f "$marker"
     # Close only the desktop consumer, not the Rofi preview or other wallpapers.
     for pid in $(consumers); do kill -TERM "$pid" 2>/dev/null || :; done
     # Use the Flatpak launcher's cleanup trap to finish renderer and CEF shutdown.
@@ -59,13 +62,40 @@ case ${1:-start} in
     start|--start) ;;
     *) exit 2 ;;
 esac
-if ! ready && [[ -z $(instances) ]]; then
-    setsid -f flatpak run "$app" 9>&- </dev/null >>"$log/producer.log" 2>&1
-fi
-for i in {1..60}; do ready && break; sleep .25; done
-ready || fail '壁纸服务未就绪，请查看 ~/.cache/vivid-run-logs/producer.log'
+start_producer() {
+    if ! ready && [[ -z $(instances) ]]; then
+        setsid -f flatpak run "$app" 9>&- </dev/null >>"$log/producer.log" 2>&1
+    fi
+    for i in {1..60}; do ready && return 0; sleep .25; done
+    fail '壁纸服务未就绪，请查看 ~/.cache/vivid-run-logs/producer.log'
+}
+use_nvidia() {
+    [[ -f "$HOME/.config/vivid-rofi/nvidia" && -r "$vendor" ]] || return 1
+    local node
+    node=$(curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:8765/api/state |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["control"]["payload"]["resolved-render-node"])') || return 1
+    [[ $node =~ ^/dev/dri/renderD[0-9]+$ ]] &&
+        grep -qx 0x10de "/sys/class/drm/${node##*/}/device/vendor"
+}
+start_producer
 if [[ -z $(consumers) ]]; then
-    setsid -f "$consumer" 9>&- </dev/null >>"$log/consumer.log" 2>&1
+    rm -f "$marker"
+    if use_nvidia; then
+        # Only the consumer inherits PRIME; the browser, Rofi and launched apps do not.
+        setsid -f env __NV_PRIME_RENDER_OFFLOAD=1 __EGL_VENDOR_LIBRARY_FILENAMES="$vendor" \
+            sh -c 'echo "$$" > "$1"; exec "$2"' sh "$marker" "$consumer" \
+            9>&- </dev/null >>"$log/consumer.log" 2>&1
+        for i in {1..20}; do
+            sleep .2
+            if [[ -s $marker ]] && hyprctl layers | grep -q "namespace: vivid, pid: $(cat "$marker")$"; then break; fi
+        done
+        if [[ ! -s $marker ]] || ! hyprctl layers | grep -q "namespace: vivid, pid: $(cat "$marker")$"; then
+            stop; start_producer
+        fi
+    fi
+    if [[ ! -s $marker ]]; then
+        setsid -f "$consumer" 9>&- </dev/null >>"$log/consumer.log" 2>&1
+    fi
 fi
 for i in {1..40}; do
     if hyprctl layers | grep -q 'namespace: vivid,'; then

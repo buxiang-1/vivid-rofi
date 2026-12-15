@@ -97,6 +97,20 @@ def panel(layer, mon):
     return x+BORDER, y+BORDER, WIDTH-2*BORDER, HEIGHT-2*BORDER
 
 
+def preview_env(layers):
+    # Match the active consumer, not just a preference that may have changed.
+    env = os.environ.copy()
+    try:
+        pid = int((Path(env['XDG_RUNTIME_DIR']) / 'vivid-rofi-nvidia.pid').read_text())
+    except (KeyError, OSError, ValueError):
+        return env
+    if any(it['pid'] == pid and it['namespace'] == 'vivid'
+           for level in ('0', '1') for it in layers.get(level, [])):
+        env.update(__NV_PRIME_RENDER_OFFLOAD='1',
+                   __EGL_VENDOR_LIBRARY_FILENAMES='/usr/share/glvnd/egl_vendor.d/10_nvidia.json')
+    return env
+
+
 def attach(rofi, mon, output, debug=False):
     # Only attach to our own mapped Rofi, never to a generic foreground window.
     deadline = time.monotonic() + .85
@@ -115,7 +129,7 @@ def attach(rofi, mon, output, debug=False):
             try:
                 args = [ROOT/'preview',str(fd),mon['name'],*map(str,rect),*map(str,info),
                         str(round(output['scale']*120))]
-                return sp.Popen(args, pass_fds=(fd,), stdin=sp.DEVNULL,
+                return sp.Popen(args, pass_fds=(fd,), stdin=sp.DEVNULL, env=preview_env(layers),
                                 stderr=None if debug else sp.DEVNULL)
             finally:
                 os.close(fd)

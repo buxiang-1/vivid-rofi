@@ -1,14 +1,178 @@
 --- a/consumer/layer-shell/src/vivid_wayland_app.c
 +++ b/consumer/layer-shell/src/vivid_wayland_app.c
-@@ -407,6 +407,7 @@
-     output->awaiting_frame = true;
-     output->next_swap_usec = vivid_wayland_monotonic_usec() + output_frame_period_usec(output);
-     output->present_count++;
+@@ -168,12 +168,6 @@
+     if (output->app)
+         vivid_wayland_input_output_destroying(output->app, output);
+     vivid_wayland_output_retire_generations(output, "layer-destroy");
+-    if (output->frame_callback) {
+-        wl_callback_destroy(output->frame_callback);
+-        output->frame_callback = NULL;
+-    }
+-    output->swap_pending = false;
+-    output->awaiting_frame = false;
+     if (output->egl_surface != EGL_NO_SURFACE && output->app) {
+         eglMakeCurrent(output->app->egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+         eglDestroySurface(output->app->egl.display, output->egl_surface);
+@@ -287,46 +281,6 @@
+     return NULL;
+ }
+ 
+-static uint64_t
+-output_frame_period_usec(const VividWaylandOutput* output)
+-{
+-    /* refresh_mhz stores wl_output millihertz. 0/unknown → ~60 Hz. */
+-    int32_t millihertz = output && output->refresh_mhz > 0 ? output->refresh_mhz : 60000;
+-    if (millihertz < 1000)
+-        millihertz = 60000;
+-    return 1000000000ull / (uint64_t)millihertz;
+-}
+-
+-static void
+-output_destroy_frame_callback(VividWaylandOutput* output)
+-{
+-    if (!output || !output->frame_callback)
+-        return;
+-    wl_callback_destroy(output->frame_callback);
+-    output->frame_callback = NULL;
+-}
+-
+-static void vivid_wayland_output_commit_swap(VividWaylandOutput* output);
+-
+-static void
+-handle_surface_frame(void* data, struct wl_callback* callback, uint32_t time)
+-{
+-    VividWaylandOutput* output = data;
+-    (void)time;
+-    if (output->frame_callback == callback)
+-        output->frame_callback = NULL;
+-    wl_callback_destroy(callback);
+-    output->awaiting_frame = false;
+-    if (output->frame_pacing_timer) {
+-        output->frame_pacing_timer = false;
+-    }
+-    vivid_wayland_output_commit_swap(output);
+-}
+-
+-static const struct wl_callback_listener surface_frame_listener = {
+-    .done = handle_surface_frame,
+-};
+-
+ static void
+ damage_whole_surface(VividWaylandOutput* output)
+ {
+@@ -341,30 +295,11 @@
+ static void
+ vivid_wayland_output_commit_swap(VividWaylandOutput* output)
+ {
+-    if (!output || !output->app || !output->swap_pending)
++    if (!output || !output->app)
+         return;
+     if (output->egl_surface == EGL_NO_SURFACE)
+         return;
+ 
+-    uint64_t now = vivid_wayland_monotonic_usec();
+-    if (output->awaiting_frame) {
+-        if (now < output->next_swap_usec)
+-            return;
+-        /*
+-         * Hyprland often skips wl_surface.frame on wallpaper layers. Use the
+-         * output refresh period to schedule another presentation attempt when
+-         * the callback is absent.
+-         */
+-        if (!output->frame_pacing_timer) {
+-            output->frame_pacing_timer = true;
+-            vivid_wayland_log("no wl_surface.frame on %s within %llums; scheduling swap attempts with a timer",
+-                              output->name[0] ? output->name : "(unnamed)",
+-                              (unsigned long long)(output_frame_period_usec(output) / 1000ull));
+-        }
+-        output->awaiting_frame = false;
+-        output_destroy_frame_callback(output);
+-    }
+-
+     if (!vivid_wayland_egl_make_current(&output->app->egl, output->egl_surface))
+         return;
+ 
+@@ -375,27 +310,14 @@
+         output->pending_configure_serial = 0;
+     }
+ 
+-    /*
+-     * linux-wallpaperengine's WaylandOutputViewport::swapOutput sequence:
+-     * request wl_surface.frame, eglSwapBuffers, then set scale + damage the
+-     * whole buffer and commit again. Hyprland often ignores later EGL swaps
+-     * on layer-shell wallpaper unless that follow-up damage/commit lands.
+-     * Frame callbacks, when they arrive, pace the next swap; a refresh-period
+-     * timer schedules another attempt on compositors that never send them.
+-     * The timer cannot interrupt a synchronous native-window buffer wait.
+-     */
+-    output_destroy_frame_callback(output);
+-    output->frame_callback = wl_surface_frame(output->surface);
+-    wl_callback_add_listener(output->frame_callback, &surface_frame_listener, output);
+-
++    /* Frame admission already tracks refresh in handle_frame_ready. Do not
++     * wait a second refresh after an EGL swap; compositor handles presentation. */
+     EGLBoolean swapped = eglSwapBuffers(output->app->egl.display, output->egl_surface);
+     if (!swapped) {
+         vivid_wayland_warn("eglSwapBuffers failed egl=0x%x on %s",
+                            eglGetError(),
+                            output->name[0] ? output->name : "(unnamed)");
+-        output_destroy_frame_callback(output);
+-        output->swap_pending = false;
+-        output->awaiting_frame = false;
++        output->app->running = false;
+         return;
+     }
+ 
+@@ -403,45 +325,12 @@
+     damage_whole_surface(output);
+     wl_surface_commit(output->surface);
+ 
+-    output->swap_pending = false;
+-    output->awaiting_frame = true;
+-    output->next_swap_usec = vivid_wayland_monotonic_usec() + output_frame_period_usec(output);
+-    output->present_count++;
++    preview.last_swap = vivid_wayland_monotonic_usec();
++    if (preview.frames == 0) preview.first_swap = preview.last_swap;
 +    preview.frames++;
      wl_display_flush(output->app->display);
  }
  
-@@ -543,6 +544,16 @@
+-static int
+-present_timeout_ms(const VividWaylandApp* app)
+-{
+-    int timeout_ms = -1;
+-    uint64_t now = vivid_wayland_monotonic_usec();
+-    for (uint32_t i = 0; i < app->n_outputs; i++) {
+-        const VividWaylandOutput* output = &app->outputs[i];
+-        if (output->destroyed || !output->swap_pending)
+-            continue;
+-        if (!output->awaiting_frame)
+-            return 0;
+-        if (now >= output->next_swap_usec)
+-            return 0;
+-        int wait_ms = (int)((output->next_swap_usec - now + 999ull) / 1000ull);
+-        if (wait_ms < 1)
+-            wait_ms = 1;
+-        if (timeout_ms < 0 || wait_ms < timeout_ms)
+-            timeout_ms = wait_ms;
+-    }
+-    return timeout_ms;
+-}
+-
+-static void
+-flush_pending_swaps(VividWaylandApp* app)
+-{
+-    for (uint32_t i = 0; i < app->n_outputs; i++) {
+-        VividWaylandOutput* output = &app->outputs[i];
+-        if (!output->destroyed && output->swap_pending)
+-            vivid_wayland_output_commit_swap(output);
+-    }
+-}
+-
+ void
+ vivid_wayland_output_present(VividWaylandOutput* output)
+ {
+@@ -543,6 +432,16 @@
          source.h = (double)generation->height;
      }
  
@@ -25,10 +189,15 @@
      bool drawn = vivid_wayland_egl_draw_frame(&output->app->egl,
                                                buffer->gl_texture,
                                                surface_w,
-@@ -595,23 +606,6 @@
- }
- 
- static void
+@@ -590,24 +489,6 @@
+     }
+     vivid_wayland_close_fd(&output->pending_release_fd);
+     output->pending_frame = false;
+-    output->swap_pending = true;
+-    vivid_wayland_output_commit_swap(output);
+-}
+-
+-static void
 -draw_clear_placeholder(VividWaylandOutput* output)
 -{
 -    vivid_wayland_output_ensure_egl(output);
@@ -42,14 +211,10 @@
 -    vivid_wayland_egl_draw_frame(&output->app->egl, 0, surface_w, surface_h, 1, 1, NULL, NULL,
 -                                 clear);
 -    output->swap_pending = true;
--    vivid_wayland_output_commit_swap(output);
--}
--
--static void
- handle_layer_configure(void* data,
-                        struct zwlr_layer_surface_v1* layer,
-                        uint32_t serial,
-@@ -638,10 +632,8 @@
+     vivid_wayland_output_commit_swap(output);
+ }
+ 
+@@ -638,10 +519,8 @@
                        serial);
      if (first && output->app && output->app->initial_topology_ready)
          vivid_wayland_producer_restart_for_topology(output->app, "layer surface configured");
@@ -62,7 +227,7 @@
      if (output->pending_frame)
          vivid_wayland_output_present(output);
      if (first && output->app && output->app->caps_sent)
-@@ -699,36 +691,21 @@
+@@ -699,36 +578,21 @@
      if (output->destroyed || output->layer_closed || !output->wl_output || !output->wl_done ||
          !app->compositor || !app->layer_shell || output->layer_surface)
          return;
@@ -108,7 +273,7 @@
      wl_surface_set_input_region(output->surface, input);
      wl_region_destroy(input);
  
-@@ -1029,7 +1006,7 @@
+@@ -1029,7 +893,7 @@
      } else if (strcmp(interface, wl_shm_interface.name) == 0) {
          vivid_wayland_input_bind_shm(app, registry, name, version);
      } else if (strcmp(interface, wl_seat_interface.name) == 0) {
@@ -117,7 +282,7 @@
      } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
          app->layer_shell = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
      } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
-@@ -1067,13 +1044,11 @@
+@@ -1067,13 +931,11 @@
  static void
  renumber_outputs(VividWaylandApp* app)
  {
@@ -135,7 +300,7 @@
      }
  }
  
-@@ -1127,9 +1102,6 @@
+@@ -1127,9 +989,6 @@
      wl_registry_add_listener(app->registry, &registry_listener, app);
      wl_display_roundtrip(app->display);
      wl_display_roundtrip(app->display);
@@ -145,7 +310,7 @@
      if (!bind_output_layers(app))
          return false;
      if (!vivid_wayland_egl_init(&app->egl, app->display))
-@@ -1144,7 +1116,7 @@
+@@ -1144,7 +1003,7 @@
          if (output->destroyed || !output->configured)
              continue;
          if (output->egl_surface == EGL_NO_SURFACE)
@@ -154,7 +319,7 @@
          if (output->pending_frame)
              vivid_wayland_output_present(output);
      }
-@@ -1204,9 +1176,11 @@
+@@ -1204,9 +1063,11 @@
      sigaction(SIGINT, &sa, NULL);
      sigaction(SIGTERM, &sa, NULL);
  
@@ -169,7 +334,7 @@
          while (wl_display_prepare_read(app->display) != 0) {
              if (wl_display_dispatch_pending(app->display) < 0) {
                  vivid_wayland_error("wl_display_dispatch_pending failed");
-@@ -1220,7 +1194,7 @@
+@@ -1220,7 +1081,7 @@
          }
          wl_display_flush(app->display);
  
@@ -178,13 +343,11 @@
          nfds_t n = 0;
          fds[n].fd = wl_display_get_fd(app->display);
          fds[n].events = POLLIN;
-@@ -1237,16 +1211,10 @@
+@@ -1237,17 +1098,9 @@
              n++;
          }
  
-+        int owner = (int)n;
-+        fds[n++] = (struct pollfd){ .fd = preview.pidfd, .events = POLLIN };
-         int timeout_ms = present_timeout_ms(app);
+-        int timeout_ms = present_timeout_ms(app);
 -        if (app->producer_fd < 0) {
 -            uint64_t now = vivid_wayland_monotonic_usec();
 -            int reconnect_ms = 0;
@@ -194,11 +357,14 @@
 -                timeout_ms = reconnect_ms;
 -        }
 -
-+        if (timeout_ms < 0 || timeout_ms > 250) timeout_ms = 250;
-         int rc = poll(fds, n, timeout_ms);
+-        int rc = poll(fds, n, timeout_ms);
++        int owner = (int)n;
++        fds[n++] = (struct pollfd){ .fd = preview.pidfd, .events = POLLIN };
++        int rc = poll(fds, n, 250);
          if (rc < 0) {
              if (errno == EINTR) {
-@@ -1280,10 +1248,7 @@
+                 wl_display_cancel_read(app->display);
+@@ -1280,11 +1133,7 @@
                  vivid_wayland_producer_on_writable(app);
          }
  
@@ -206,13 +372,14 @@
 -            vivid_wayland_monotonic_usec() >= app->next_reconnect_usec)
 -            vivid_wayland_producer_connect(app);
 -
+-        flush_pending_swaps(app);
 +        if (fds[owner].revents) break;
-         flush_pending_swaps(app);
      }
  
+     g_app_for_signal = NULL;
 --- a/consumer/layer-shell/src/vivid_wayland_app.h
 +++ b/consumer/layer-shell/src/vivid_wayland_app.h
-@@ -15,6 +15,14 @@
+@@ -15,6 +15,15 @@
  #define VIVID_WAYLAND_RECONNECT_INITIAL_MS 1200u
  #define VIVID_WAYLAND_RECONNECT_MAX_MS 30000u
  
@@ -220,13 +387,34 @@
 +    int pidfd, left, top, w, h, lw, lh, pw, ph, scale120;
 +    const char *name;
 +    uint32_t id, index, frames;
-+    uint64_t next_frame;
++    uint64_t next_frame, first_swap, last_swap;
++    uint32_t max_fps, received;
 +} Preview;
 +extern Preview preview;
 +
  enum VividWaylandLayer {
      VIVID_WAYLAND_LAYER_BACKGROUND = 0,
      VIVID_WAYLAND_LAYER_BOTTOM = 1,
+@@ -118,19 +127,6 @@
+     uint32_t pending_buffer;
+     bool pending_frame;
+ 
+-    /*
+-     * Producer DMA-BUF shadow-copy is independent of compositor vsync.
+-     * The EGL native window can still wait for a compositor-released buffer
+-     * even with swap interval zero; callback scheduling cannot interrupt it.
+-     * swap_pending = GLES back-buffer has a new frame to post.
+-     * awaiting_frame = waiting for wl_surface.frame or the refresh timer.
+-     */
+-    struct wl_callback* frame_callback;
+-    bool swap_pending;
+-    bool awaiting_frame;
+-    bool frame_pacing_timer;
+-    uint32_t present_count;
+-    uint64_t next_swap_usec;
+ } VividWaylandOutput;
+ 
+ typedef struct VividWaylandApp {
 --- a/consumer/layer-shell/src/vivid_wayland_egl.c
 +++ b/consumer/layer-shell/src/vivid_wayland_egl.c
 @@ -68,17 +68,23 @@
@@ -256,7 +444,7 @@
  static bool
 --- a/consumer/layer-shell/src/vivid_wayland_main.c
 +++ b/consumer/layer-shell/src/vivid_wayland_main.c
-@@ -1,90 +1,48 @@
+@@ -1,90 +1,53 @@
  #define _GNU_SOURCE
 -
  #include "vivid_wayland_app.h"
@@ -354,6 +542,8 @@
 +        .pw = number(argv[11], 1, 32768), .ph = number(argv[12], 1, 32768),
 +        .scale120 = number(argv[13], 120, 480),
 +    };
++    const char *limit = getenv("VIVID_ROFI_FPS");
++    preview.max_fps = (limit && *limit) ? number(limit, 15, 240) : 180;
 +    struct pollfd watch = { .fd = preview.pidfd, .events = POLLIN };
 +    if (poll(&watch, 1, 0) != 0 || preview.left + preview.w > preview.lw ||
 +        preview.top + preview.h > preview.lh ||
@@ -376,6 +566,9 @@
 +    if (vivid_wayland_app_init(&app, VIVID_WAYLAND_LAYER_TOP) && !poll(&watch,1,0))
 +        rc = vivid_wayland_app_run(&app);
 +    fprintf(stderr, "preview: %u frames presented\n", preview.frames);
++    if (preview.last_swap > preview.first_swap)
++        fprintf(stderr, "preview: received %u frames, %.1f swaps/s\n", preview.received,
++                (preview.frames - 1) * 1e6 / (preview.last_swap - preview.first_swap));
      vivid_wayland_app_finish(&app);
      return rc;
  }
@@ -493,20 +686,29 @@
  }
  
  void
-@@ -810,6 +787,16 @@
+@@ -810,6 +787,25 @@
          return;
      }
  
 +    /* Same release path as superseded frames: never hold a skipped buffer. */
 +    uint64_t now = vivid_wayland_monotonic_usec();
-+    if (now < preview.next_frame || !app->running) {
++    preview.received++;
++    uint32_t rate = preview.max_fps * 1000u;
++    if (output->refresh_mhz >= 1000 && (uint32_t)output->refresh_mhz < rate)
++        rate = (uint32_t)output->refresh_mhz;
++    const uint64_t period = 1000000000ull / rate;
++    /* One frame of burst tolerance prevents phase jitter from skipping a
++     * frame when the average source rate is below the display refresh. */
++    if (now + period < preview.next_frame || !app->running) {
 +        if (!vivid_wayland_signal_release_syncobj(generation->render_node, release_fd,
 +                                                 "preview-skip")) app->running = false;
 +        vivid_wayland_close_fd(&acquire_fd);
 +        vivid_wayland_close_fd(&release_fd);
 +        return;
 +    }
-+    preview.next_frame = now + 40000; /* at most 25 fps */
++    if (now > preview.next_frame + period)
++        preview.next_frame = now;
++    preview.next_frame += period;
      if (output->pending_frame) {
          vivid_wayland_signal_release_syncobj(generation->render_node, output->pending_release_fd,
                                               "superseded");
